@@ -12,17 +12,24 @@ same place NVIDIA Control Panel and NVIDIA Profile Inspector write to). This
 app talks to that database through NVAPI, NVIDIA's own driver API, which ships
 with every GeForce driver as nvapi64.dll. Nothing is patched or injected.
 
-The two settings it changes (IDs from NVIDIA's NvApiDriverSettings.h):
-    VRR_MODE         0x1194F158  "Enable G-SYNC globally"
-    VRRREQUESTSTATE  0x1094F1F7  "VRR requested state"
-Values: 0 = off, 1 = fullscreen only, 2 = fullscreen and windowed.
+Settings it changes (names as shown in NVIDIA Profile Inspector):
+    0x1194F158  GSYNC - Application Mode   0 off, 1 fullscreen, 2 fullscreen + windowed
+    0x1094F1F7  GSYNC - Global Mode        same values
 
-The tray menu can also show or hide the on-screen G-SYNC indicator:
-    VRROVERLAYINDICATOR  0x1095F16F  "Display the VRR Overlay Indicator"
+Where they are written: the base (global) profile, plus the active global
+preset if it has its own copy. Recording NVIDIA Control Panel's "Set up G-SYNC"
+page confirmed it writes the two mode settings there and nowhere else.
+Programs (Control Panel included) read them when they start, so restart them
+to see a change.
+
+The on-screen G-SYNC indicator can't be changed that way: Control Panel switches
+it through a private driver call. SyncSwitch instead picks Display > G-SYNC
+Indicator from Control Panel's own menu (see ControlPanelIndicator).
 
 Command line (handy for scripts / Stream Deck etc.):
     SyncSwitch.exe --toggle | --on | --off | --status
     SyncSwitch.exe --on --mode windowed
+    SyncSwitch.exe --indicator on|off|toggle   (via NVIDIA Control Panel)
 """
 
 from __future__ import annotations
@@ -33,10 +40,12 @@ import ctypes
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from ctypes import (
     CFUNCTYPE, POINTER, Structure, Union, byref, c_char, c_int, c_long,
     c_size_t, c_ssize_t, c_uint, c_uint8, c_uint16, c_uint32, c_uint64,
@@ -46,6 +55,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 APP_NAME = "SyncSwitch"
 APP_TITLE = "SyncSwitch"
+APP_VERSION = "1.5"
 IS_WINDOWS = sys.platform == "win32"
 
 # ---------------------------------------------------------------------------
@@ -69,10 +79,10 @@ NVAPI_NVIDIA_DEVICE_NOT_FOUND = -6
 NVAPI_INVALID_USER_PRIVILEGE = -137
 NVAPI_SETTING_NOT_FOUND = -160
 
-VRR_MODE_ID = 0x1194F158          # "Enable G-SYNC globally"
-VRR_REQUEST_STATE_ID = 0x1094F1F7  # "VRR requested state"
-GSYNC_SETTING_IDS = (VRR_MODE_ID, VRR_REQUEST_STATE_ID)
-VRR_INDICATOR_ID = 0x1095F16F      # "Display the VRR Overlay Indicator" (0 = off, 1 = on)
+# G-SYNC settings (IDs as listed by NVIDIA Profile Inspector / NvApiDriverSettings.h)
+APP_MODE_ID = 0x1194F158        # GSYNC - Application Mode  (VRR_MODE)
+GLOBAL_MODE_ID = 0x1094F1F7     # GSYNC - Global Mode       (VRRREQUESTSTATE)
+MODE_IDS = (APP_MODE_ID, GLOBAL_MODE_ID)
 
 NVDRS_DWORD_TYPE = 0
 NVDRS_CURRENT_PROFILE_LOCATION = 0
@@ -177,7 +187,6 @@ class NvApi:
         self._get_global_profile = bind("DRS_GetCurrentGlobalProfile", H, POINTER(H))
         self._get_setting = bind("DRS_GetSetting", H, H, c_uint32, POINTER(NVDRS_SETTING))
         self._set_setting = bind("DRS_SetSetting", H, H, POINTER(NVDRS_SETTING))
-
         self.check("NvAPI_Initialize", self._initialize())
 
     # -- helpers ------------------------------------------------------------
@@ -217,6 +226,9 @@ class NvApi:
             return None
         return p
 
+    def same_profile(self, a, b) -> bool:
+        return a is not None and b is not None and a.value == b.value
+
     def get_dword(self, session, profile, setting_id: int) -> tuple[int, int] | None:
         """Returns (value, location) or None if the setting isn't set anywhere."""
         s = NVDRS_SETTING()
@@ -233,72 +245,95 @@ class NvApi:
         s.settingId = setting_id
         s.settingType = NVDRS_DWORD_TYPE
         s.current.u32 = value
-        self.check("NvAPI_DRS_SetSetting", self._set_setting(session, profile, byref(s)))
+        self.check(f"NvAPI_DRS_SetSetting(0x{setting_id:08X})",
+                   self._set_setting(session, profile, byref(s)))
 
     def save(self, session) -> None:
         self.check("NvAPI_DRS_SaveSettings", self._save_settings(session))
 
 
 class GSyncController:
-    """Reads and writes the global G-SYNC mode."""
+    """Reads and writes the global G-SYNC settings.
 
-    def __init__(self) -> None:
-        self.api = NvApi()
+    `api` is an NvApi; tests pass a stand-in with the same methods.
+    """
 
-    def _target_profiles(self, s, setting_id: int = VRR_MODE_ID) -> list:
-        # The base profile holds the global switch. If the active global
-        # preset has its own copy of the setting, it overrides the base
-        # profile, so keep that one in sync too.
-        profiles = [self.api.base_profile(s)]
-        g = self.api.global_profile(s)
-        if g is not None and g.value != profiles[0].value:
-            found = self.api.get_dword(s, g, setting_id)
-            if found and found[1] == NVDRS_CURRENT_PROFILE_LOCATION:
-                profiles.append(g)
+    def __init__(self, api=None) -> None:
+        self.api = api if api is not None else NvApi()
+
+    # -- where settings live --------------------------------------------------
+    def _own_value(self, s, profile, setting_id: int) -> int | None:
+        """The value stored in this exact profile (not inherited), or None."""
+        found = self.api.get_dword(s, profile, setting_id)
+        if found and found[1] == NVDRS_CURRENT_PROFILE_LOCATION:
+            return found[0]
+        return None
+
+    def _global_profiles(self, s, setting_id: int) -> list:
+        """The base profile, plus the active global preset if it has its own copy."""
+        base = self.api.base_profile(s)
+        profiles = [base]
+        preset = self.api.global_profile(s)
+        if preset is not None and not self.api.same_profile(preset, base):
+            if self._own_value(s, preset, setting_id) is not None:
+                profiles.append(preset)
         return profiles
 
-    def read_indicator(self) -> bool:
-        """True if the on-screen G-SYNC indicator is enabled."""
-        with self.api.session() as s:
-            base = self.api.base_profile(s)
-            found = self.api.get_dword(s, base, VRR_INDICATOR_ID)
-            g = self.api.global_profile(s)
-            if g is not None and g.value != base.value:
-                own = self.api.get_dword(s, g, VRR_INDICATOR_ID)
-                if own and own[1] == NVDRS_CURRENT_PROFILE_LOCATION:
-                    found = own
-            return bool(found and found[0])  # not set anywhere = hidden
+    def _effective_global(self, s, setting_id: int) -> int | None:
+        """Value from the active global preset if it overrides, else the base profile."""
+        base = self.api.base_profile(s)
+        preset = self.api.global_profile(s)
+        if preset is not None and not self.api.same_profile(preset, base):
+            own = self._own_value(s, preset, setting_id)
+            if own is not None:
+                return own
+        found = self.api.get_dword(s, base, setting_id)
+        return found[0] if found else None
 
-    def write_indicator(self, enabled: bool) -> None:
-        with self.api.session() as s:
-            for profile in self._target_profiles(s, VRR_INDICATOR_ID):
-                self.api.set_dword(s, profile, VRR_INDICATOR_ID, 1 if enabled else 0)
-            self.api.save(s)
-
+    # -- G-SYNC mode ------------------------------------------------------------
     def read_mode(self) -> int:
         with self.api.session() as s:
-            base = self.api.base_profile(s)
-            found = (self.api.get_dword(s, base, VRR_MODE_ID)
-                     or self.api.get_dword(s, base, VRR_REQUEST_STATE_ID))
-            g = self.api.global_profile(s)
-            if g is not None and g.value != base.value:
-                own = self.api.get_dword(s, g, VRR_MODE_ID)
-                if own and own[1] == NVDRS_CURRENT_PROFILE_LOCATION:
-                    found = own  # active global preset overrides the base profile
-            if found is None:
-                return MODE_FULLSCREEN  # driver default
-            value = found[0]
-            return value if value in MODE_NAMES else MODE_FULLSCREEN
+            app = self._effective_global(s, APP_MODE_ID)
+            if app is None:
+                app = self._effective_global(s, GLOBAL_MODE_ID)
+            if app is None or app not in MODE_NAMES:
+                app = MODE_FULLSCREEN  # driver default
+            return app
+
+    def _try_set(self, s, profile, setting_id: int, value: int) -> bool:
+        """Write one setting. Returns False if this driver doesn't know the
+        setting (NVAPI_SETTING_NOT_FOUND), so callers can skip it; any other
+        failure is raised."""
+        try:
+            self.api.set_dword(s, profile, setting_id, value)
+            return True
+        except NeedsAdminError:
+            raise
+        except NvApiError as e:
+            if e.status == NVAPI_SETTING_NOT_FOUND:
+                return False
+            raise
+
+    def _write_global(self, s, setting_ids, value: int, label: str) -> None:
+        """Write each setting to the global profiles, skipping settings this
+        driver doesn't support. Fails only if none of them could be written."""
+        written = False
+        for setting_id in setting_ids:
+            for profile in self._global_profiles(s, setting_id):
+                written = self._try_set(s, profile, setting_id, value) or written
+        if not written:
+            ids = ", ".join(f"0x{i:08X}" for i in setting_ids)
+            raise NvApiError(label, NVAPI_SETTING_NOT_FOUND,
+                             f"this NVIDIA driver doesn't support the setting ({ids})")
 
     def write_mode(self, mode: int) -> None:
         if mode not in MODE_NAMES:
             raise ValueError(f"invalid G-SYNC mode {mode}")
+        # Recorded on a real system: Control Panel's "Set up G-SYNC" page writes
+        # exactly these two settings to the base profile, and nothing else.
         with self.api.session() as s:
-            for profile in self._target_profiles(s):
-                for setting_id in GSYNC_SETTING_IDS:
-                    self.api.set_dword(s, profile, setting_id, mode)
+            self._write_global(s, MODE_IDS, mode, "G-SYNC mode")
             self.api.save(s)
-
 
 # ---------------------------------------------------------------------------
 # Config
@@ -509,6 +544,355 @@ class HotkeyListener(threading.Thread):
 CREATE_NO_WINDOW = 0x08000000
 
 
+# Finds the installed NVIDIA Control Panel app (Microsoft Store version, used by
+# all current drivers) and starts it by its real app ID. Exit code 1 = not found.
+_LAUNCH_NVCP_PS = (
+    "$p = Get-AppxPackage -Name 'NVIDIACorp.NVIDIAControlPanel' | Select-Object -First 1;"
+    "if (-not $p) { exit 1 };"
+    "$app = (Get-AppxPackageManifest $p).Package.Applications.Application | Select-Object -First 1;"
+    "Start-Process ('shell:AppsFolder\\' + $p.PackageFamilyName + '!' + $app.Id);"
+    "exit 0"
+)
+
+
+def open_nvidia_control_panel() -> bool:
+    """Start NVIDIA Control Panel. Blocks for about a second; call off the UI thread.
+
+    Never falls back to a guessed app ID: Explorer opens Documents when it
+    doesn't recognise one, which is worse than a clear message.
+    """
+    classic = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"),
+                           "NVIDIA Corporation", "Control Panel Client", "nvcplui.exe")
+    if os.path.exists(classic):
+        try:
+            subprocess.Popen([classic], creationflags=CREATE_NO_WINDOW)
+            return True
+        except OSError:
+            pass
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _LAUNCH_NVCP_PS],
+            capture_output=True, timeout=20, creationflags=CREATE_NO_WINDOW)
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# G-SYNC indicator via NVIDIA Control Panel's own menu
+# ---------------------------------------------------------------------------
+# Control Panel turns the indicator on and off through a private driver call
+# that isn't stored in any driver profile or registry setting other apps can change.
+# So SyncSwitch asks Control Panel to do it: it finds the "G-SYNC Indicator"
+# item in Control Panel's standard Windows menu, reads its tick, and sends the
+# same command a click would. No mouse movement, and the window can stay hidden.
+NVCP_EXE = "nvcplui.exe"
+INDICATOR_MENU_RE = re.compile(r"G-?SYNC", re.IGNORECASE)
+
+
+class IndicatorError(Exception):
+    pass
+
+
+def clean_menu_text(text: str) -> str:
+    """'&Display' -> 'Display', 'G-SYNC Indicator\\tCtrl+X' -> 'G-SYNC Indicator'."""
+    return text.split("\t", 1)[0].replace("&&", "\0").replace("&", "").replace("\0", "&").strip()
+
+
+def pick_indicator_item(items: list[tuple[str, str]]) -> int | None:
+    """Given (top menu, item text) pairs, return the index of the G-SYNC
+    indicator item. Prefers an item that says 'indicator' and sits in the
+    Display menu; falls back to any G-SYNC item (other languages)."""
+    def score(entry):
+        top, text = entry
+        if not INDICATOR_MENU_RE.search(text):
+            return -1
+        s = 1
+        if "indicator" in text.lower():
+            s += 2
+        if "display" in top.lower():
+            s += 1
+        return s
+
+    best, best_score = None, 0
+    for i, entry in enumerate(items):
+        sc = score(entry)
+        if sc > best_score:
+            best, best_score = i, sc
+    return best
+
+
+class Win32Menus:
+    """The Win32 calls needed to drive another app's menu.
+
+    Reading menus (GetMenu, GetMenuString, GetMenuState) is passive: it never
+    sends the other app a message. The only messages SyncSwitch sends are one
+    WM_COMMAND (the "click"), harmless WM_NULL pings, and WM_CLOSE.
+    """
+
+    WM_NULL, WM_CLOSE, WM_COMMAND = 0x0000, 0x0010, 0x0111
+    MF_BYPOSITION, MF_CHECKED = 0x0400, 0x0008
+    GW_OWNER, SMTO_ABORTIFHUNG = 4, 0x0002
+    SYNCHRONIZE, PROCESS_QUERY_LIMITED_INFORMATION = 0x00100000, 0x1000
+    WAIT_OBJECT_0 = 0
+
+    def __init__(self) -> None:
+        from ctypes import WINFUNCTYPE, c_bool
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        H = c_void_p
+        u.EnumWindows.argtypes = [c_void_p, c_ssize_t]
+        u.GetWindowThreadProcessId.argtypes = [H, POINTER(c_uint32)]
+        u.IsWindowVisible.argtypes = [H]
+        u.GetWindow.argtypes = [H, c_uint]
+        u.GetWindow.restype = H
+        u.GetMenu.argtypes = [H]
+        u.GetMenu.restype = H
+        u.GetSubMenu.argtypes = [H, c_int]
+        u.GetSubMenu.restype = H
+        u.GetMenuItemCount.argtypes = [H]
+        u.GetMenuStringW.argtypes = [H, c_uint, c_wchar_p, c_int, c_uint]
+        u.GetMenuItemID.argtypes = [H, c_int]
+        u.GetMenuItemID.restype = c_uint
+        u.GetMenuState.argtypes = [H, c_uint, c_uint]
+        u.GetMenuState.restype = c_uint
+        u.SendMessageTimeoutW.argtypes = [H, c_uint, c_size_t, c_ssize_t, c_uint, c_uint,
+                                          POINTER(c_size_t)]
+        u.SendMessageTimeoutW.restype = c_ssize_t
+        u.PostMessageW.argtypes = [H, c_uint, c_size_t, c_ssize_t]
+        u.IsWindow.argtypes = [H]
+        u.WaitForInputIdle.argtypes = [H, c_uint32]
+        u.WaitForInputIdle.restype = c_uint32
+        k.OpenProcess.argtypes = [c_uint32, c_int, c_uint32]
+        k.OpenProcess.restype = H
+        k.QueryFullProcessImageNameW.argtypes = [H, c_uint32, c_wchar_p, POINTER(c_uint32)]
+        k.CloseHandle.argtypes = [H]
+        self.u, self.k = u, k
+        self._enum_proc_type = WINFUNCTYPE(c_bool, c_void_p, c_ssize_t)
+
+    def _open_process(self, hwnd, access: int):
+        pid = c_uint32()
+        self.u.GetWindowThreadProcessId(hwnd, byref(pid))
+        return self.k.OpenProcess(access, 0, pid.value)
+
+    def _exe_name(self, hwnd) -> str:
+        h = self._open_process(hwnd, self.PROCESS_QUERY_LIMITED_INFORMATION)
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = c_uint32(1024)
+            if not self.k.QueryFullProcessImageNameW(h, 0, buf, byref(size)):
+                return ""
+            return os.path.basename(buf.value).lower()
+        finally:
+            self.k.CloseHandle(h)
+
+    def find_windows(self, exe: str) -> list:
+        """Visible top-level windows belonging to a program, by exe name."""
+        found = []
+
+        def callback(hwnd, _):
+            if (self.u.IsWindowVisible(hwnd) and not self.u.GetWindow(hwnd, self.GW_OWNER)
+                    and self._exe_name(hwnd) == exe):
+                found.append(hwnd)
+            return True
+
+        self.u.EnumWindows(self._enum_proc_type(callback), 0)
+        return found
+
+    def menu_bar(self, hwnd):
+        return self.u.GetMenu(hwnd)
+
+    def items(self, hmenu) -> int:
+        return max(self.u.GetMenuItemCount(hmenu), 0)
+
+    def text(self, hmenu, index: int) -> str:
+        buf = ctypes.create_unicode_buffer(256)
+        self.u.GetMenuStringW(hmenu, index, buf, 256, self.MF_BYPOSITION)
+        return clean_menu_text(buf.value)
+
+    def submenu(self, hmenu, index: int):
+        return self.u.GetSubMenu(hmenu, index)
+
+    def command_id(self, hmenu, index: int) -> int:
+        return self.u.GetMenuItemID(hmenu, index)
+
+    def checked(self, hmenu, index: int) -> bool:
+        return bool(self.u.GetMenuState(hmenu, index, self.MF_BYPOSITION) & self.MF_CHECKED)
+
+    def wait_idle(self, hwnd, timeout_ms: int) -> bool:
+        """Wait until the app has finished starting and is waiting for input."""
+        h = self._open_process(hwnd, self.SYNCHRONIZE | self.PROCESS_QUERY_LIMITED_INFORMATION)
+        if not h:
+            return False
+        try:
+            return self.u.WaitForInputIdle(h, timeout_ms) == self.WAIT_OBJECT_0
+        finally:
+            self.k.CloseHandle(h)
+
+    def responsive(self, hwnd, timeout_ms: int) -> bool:
+        """True once the window has processed everything sent to it so far."""
+        result = c_size_t()
+        return bool(self.u.SendMessageTimeoutW(hwnd, self.WM_NULL, 0, 0, self.SMTO_ABORTIFHUNG,
+                                               timeout_ms, byref(result)))
+
+    def send_command(self, hwnd, command_id: int) -> bool:
+        return bool(self.u.PostMessageW(hwnd, self.WM_COMMAND, command_id, 0))
+
+    def close(self, hwnd) -> None:
+        self.u.PostMessageW(hwnd, self.WM_CLOSE, 0, 0)
+
+    def alive(self, hwnd) -> bool:
+        return bool(self.u.IsWindow(hwnd))
+
+
+class ControlPanelIndicator:
+    """Toggles Control Panel's Display > G-SYNC Indicator for you, gently:
+    wait until Control Panel has fully started, send one command, wait until
+    it has finished handling it, then close it (only if SyncSwitch opened it).
+
+    `menus` is a Win32Menus (tests pass a fake), `launch` starts Control Panel.
+    """
+
+    LAUNCH_TIMEOUT = 30.0   # seconds for the window and menu to appear
+    IDLE_TIMEOUT_MS = 20000  # for Control Panel to finish starting
+    SETTLE = 2.0            # extra pause after it reports ready
+    RESPONSIVE_MS = 10000   # max wait for it to finish handling a message
+    AFTER_COMMAND = 1.0     # pause before reading the result / closing
+    POLL = 0.5
+
+    def __init__(self, menus=None, launch=None, sleep=time.sleep, clock=time.monotonic):
+        self.menus = menus if menus is not None else Win32Menus()
+        self.launch = launch if launch is not None else open_nvidia_control_panel
+        self.sleep = sleep
+        self.clock = clock
+        self.left_open = False  # set if Control Panel was too busy to close
+
+    # -- finding the menu item (read-only) ---------------------------------------
+    def _locate(self, hwnd):
+        """(submenu, item index) of the G-SYNC indicator item, or None."""
+        m = self.menus
+        bar = m.menu_bar(hwnd)
+        if not bar:
+            return None
+        candidates = []  # (submenu, index, top title, item text)
+        for top in range(m.items(bar)):
+            sub = m.submenu(bar, top)
+            if not sub:
+                continue
+            title = m.text(bar, top)
+            for i in range(m.items(sub)):
+                candidates.append((sub, i, title, m.text(sub, i)))
+        pick = pick_indicator_item([(c[2], c[3]) for c in candidates])
+        if pick is None:
+            return None
+        sub, index, _, _ = candidates[pick]
+        return sub, index
+
+    def _menu_summary(self, hwnd) -> str:
+        """'Display: Rotate display, G-SYNC Indicator; Help: About' for error messages."""
+        m = self.menus
+        bar = m.menu_bar(hwnd)
+        if not bar:
+            return "no menu bar"
+        parts = []
+        for top in range(m.items(bar)):
+            sub = m.submenu(bar, top)
+            names = [m.text(sub, i) for i in range(m.items(sub))] if sub else []
+            parts.append(f"{m.text(bar, top)}: {', '.join(n for n in names if n) or '-'}")
+        return "; ".join(parts) or "empty menu bar"
+
+    def _wait_for_window(self):
+        """Wait for Control Panel's window and menu; returns (hwnd, location)."""
+        deadline = self.clock() + self.LAUNCH_TIMEOUT
+        while self.clock() < deadline:
+            for hwnd in self.menus.find_windows(NVCP_EXE):
+                location = self._locate(hwnd)
+                if location is not None:
+                    return hwnd, location
+            self.sleep(self.POLL)
+        return None, None
+
+    def _close_when_done(self, hwnd) -> bool:
+        """Close Control Panel once it's idle. Returns False if it's stuck."""
+        m = self.menus
+        if not m.alive(hwnd):
+            return True
+        if not m.responsive(hwnd, self.RESPONSIVE_MS):
+            return False
+        m.close(hwnd)
+        return True
+
+    # -- public ----------------------------------------------------------------
+    def set(self, enabled: bool | None) -> bool | None:
+        """Turn the indicator on (True), off (False) or toggle it (None).
+
+        Returns the new state, or None if the command was sent but Control
+        Panel's menu didn't show a change (the switch may still have worked).
+        Raises IndicatorError with a readable message.
+        """
+        m = self.menus
+        opened_by_us = False
+        hwnd, location = None, None
+        for existing in m.find_windows(NVCP_EXE):
+            location = self._locate(existing)
+            if location is not None:
+                hwnd = existing
+                break
+
+        if hwnd is None:
+            if not self.launch():
+                raise IndicatorError("Couldn't start NVIDIA Control Panel. Is it installed?")
+            opened_by_us = True
+            hwnd, location = self._wait_for_window()
+            if hwnd is None:
+                windows = m.find_windows(NVCP_EXE)
+                seen = self._menu_summary(windows[0]) if windows else "no window found"
+                for w in windows:
+                    m.wait_idle(w, self.IDLE_TIMEOUT_MS)  # never poke it mid-startup
+                    self._close_when_done(w)
+                raise IndicatorError("NVIDIA Control Panel opened, but its G-SYNC Indicator "
+                                     "menu item wasn't found. Does your monitor support "
+                                     f"G-SYNC? (Menus seen: {seen})")
+            # Let Control Panel finish loading before touching it.
+            m.wait_idle(hwnd, self.IDLE_TIMEOUT_MS)
+            self.sleep(self.SETTLE)
+
+        self.left_open = False
+        try:
+            return self._switch(hwnd, location, enabled)
+        finally:
+            if opened_by_us and not self._close_when_done(hwnd):
+                self.left_open = True  # caller tells the user; never hide the real result
+
+    def _switch(self, hwnd, location, enabled: bool | None) -> bool | None:
+        m = self.menus
+        if not m.responsive(hwnd, self.RESPONSIVE_MS):
+            raise IndicatorError("NVIDIA Control Panel isn't responding, so SyncSwitch "
+                                 "left it alone. Try again once it has finished loading.")
+        sub, index = location
+        before = m.checked(sub, index)
+        if enabled is not None and enabled == before:
+            return before
+        if not m.send_command(hwnd, m.command_id(sub, index)):
+            raise IndicatorError(
+                "Windows blocked SyncSwitch from using Control Panel's menu. If "
+                "Control Panel is running as administrator, run SyncSwitch as "
+                "administrator too.")
+        self.sleep(self.AFTER_COMMAND)
+        m.responsive(hwnd, self.RESPONSIVE_MS)  # wait until it has handled the click
+        after = m.checked(sub, index)
+        return after if after != before else None
+
+
+def indicator_result_text(shown: bool | None) -> str:
+    if shown is None:
+        return ("Sent the switch to NVIDIA Control Panel. Its menu didn't confirm the new "
+                "state, so check the overlay in a game.")
+    return f"G-SYNC indicator turned {'on' if shown else 'off'}."
+
+
 def is_admin() -> bool:
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
@@ -541,8 +925,6 @@ def relaunch_as_admin() -> bool:
 def acquire_single_instance(wait_seconds: float = 0):
     """Returns a mutex handle, or None if another instance is already running.
     With wait_seconds, keeps trying (used when restarting as administrator)."""
-    import time
-
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.restype = c_void_p
     k32.CreateMutexW.argtypes = [c_void_p, c_int, c_wchar_p]
@@ -658,12 +1040,11 @@ class TrayApp:
         self.error: str | None = None
         self.mode: int | None = None
         self._startup_cached = False
-        self.indicator = False
+        self.indicator_busy = False
         self.controller: GSyncController | None = None
         try:
             self.controller = GSyncController()
             self.mode = self.controller.read_mode()
-            self.indicator = self.controller.read_indicator()
         except NvApiError as e:
             self.error = str(e)
 
@@ -712,6 +1093,9 @@ class TrayApp:
                 save_config(self.config)
                 if self.mode not in (None, MODE_OFF):
                     self.apply_mode(mode)
+                else:
+                    self.notify(f"G-SYNC will use {MODE_NAMES[mode]} mode "
+                                "the next time you turn it on.")
                 self.refresh_ui()
             return handler
 
@@ -726,8 +1110,8 @@ class TrayApp:
                 Item("Fullscreen and windowed", set_on_mode(MODE_FULLSCREEN_WINDOWED), radio=True,
                      checked=lambda item: self.config["on_mode"] == MODE_FULLSCREEN_WINDOWED),
             ), enabled=enabled),
-            Item("Show G-SYNC indicator", lambda icon, item: self.toggle_indicator(),
-                 checked=lambda item: self.indicator, enabled=enabled),
+            Item("Toggle G-SYNC indicator", lambda icon, item: self.toggle_indicator(),
+                 enabled=lambda item: not self.indicator_busy),
             Menu.SEPARATOR,
             Item("Change hotkey...", lambda icon, item: self.open_hotkey_dialog()),
             Item("Show notifications", self._toggle_notifications,
@@ -747,32 +1131,37 @@ class TrayApp:
             return
         try:
             self.mode = self.controller.read_mode()
-            self.indicator = self.controller.read_indicator()
             self.error = None
         except NvApiError as e:
             self.error = str(e)
         self.refresh_ui()
 
     def toggle_indicator(self) -> None:
-        if self.controller is None:
-            self.notify(self.error or "NVIDIA driver not available.", force=True)
+        """Flip Display > G-SYNC Indicator through Control Panel's own menu.
+        Takes a few seconds, so it runs in the background."""
+        if self.indicator_busy:
             return
-        try:
-            with self.lock:
-                target = not self.controller.read_indicator()
-                self.controller.write_indicator(target)
-                self.indicator = self.controller.read_indicator()
-            if self.indicator == target:
-                self.notify(f"G-SYNC indicator {'shown' if target else 'hidden'}. "
-                            "Restart open games to see the change.")
-            else:
-                self.notify("The driver did not accept the change.", force=True)
-        except NeedsAdminError:
-            self.notify("Changing the indicator needs administrator rights. Use "
-                        "\"Restart as administrator\" from the tray menu.", force=True)
-        except NvApiError as e:
-            self.notify(f"Couldn't change the indicator: {e}", force=True)
+        self.indicator_busy = True
         self.refresh_ui()
+        self.notify("Switching the G-SYNC indicator through NVIDIA Control Panel...")
+
+        def work():
+            automation = None
+            try:
+                automation = ControlPanelIndicator()
+                message = indicator_result_text(automation.set(None))
+            except IndicatorError as e:
+                message = str(e)
+            except Exception as e:  # never let a background error kill the tray
+                message = f"Couldn't switch the G-SYNC indicator: {e}"
+            finally:
+                self.indicator_busy = False
+            if automation is not None and automation.left_open:
+                message += " Control Panel is still busy, so it was left open."
+            self.notify(message, force=True)
+            self.refresh_ui()
+
+        threading.Thread(target=work, daemon=True).start()
 
     def apply_mode(self, target: int) -> None:
         if self.controller is None:
@@ -784,7 +1173,8 @@ class TrayApp:
                 self.mode = self.controller.read_mode()
             self.error = None
             if self.mode == target:
-                self.notify(self._status_text())
+                self.notify(f"{self._status_text()}. Restart open apps and games "
+                            "to apply it there.")
             else:
                 self.notify("The driver did not accept the change.", force=True)
         except NeedsAdminError:
@@ -975,10 +1365,36 @@ class TrayApp:
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+def attach_console() -> None:
+    """Let the windowed .exe print to the Command Prompt it was started from."""
+    if sys.stdout is not None and sys.stdout.isatty():
+        return
+    with contextlib.suppress(Exception):
+        if ctypes.WinDLL("kernel32").AttachConsole(-1):  # ATTACH_PARENT_PROCESS
+            sys.stdout = open("CONOUT$", "w", encoding="utf-8", errors="replace")
+            sys.stderr = sys.stdout
+            print()  # start below the prompt the shell has already drawn
+
+
 def run_cli(args) -> int:
+    attach_console()
+
     def out(text: str) -> None:
         if sys.stdout:
             print(text)
+
+    if args.indicator:  # works through Control Panel, not NVAPI
+        want = {"on": True, "off": False, "toggle": None}[args.indicator]
+        automation = ControlPanelIndicator()
+        try:
+            out(indicator_result_text(automation.set(want)))
+            code = 0
+        except IndicatorError as e:
+            out(str(e))
+            code = 1
+        if automation.left_open:
+            out("NVIDIA Control Panel is still busy, so it was left open.")
+        return code
 
     try:
         ctrl = GSyncController()
@@ -999,7 +1415,7 @@ def run_cli(args) -> int:
         out(f"G-SYNC is now {MODE_NAMES[ctrl.read_mode()]}")
         return 0
     except NeedsAdminError:
-        out("Administrator rights are required. Run from an elevated prompt.")
+        out("Administrator rights are required. Run from an elevated Command Prompt.")
         return 2
     except NvApiError as e:
         out(str(e))
@@ -1013,8 +1429,11 @@ def main() -> int:
     g.add_argument("--on", action="store_true", help="turn G-SYNC on and exit")
     g.add_argument("--off", action="store_true", help="turn G-SYNC off and exit")
     g.add_argument("--status", action="store_true", help="print the current state and exit")
+    g.add_argument("--indicator", choices=("on", "off", "toggle"),
+                   help="switch NVIDIA Control Panel's G-SYNC indicator (opens it briefly)")
     p.add_argument("--mode", choices=("fullscreen", "windowed"),
                    help="mode to use when turning on (default: last used)")
+    p.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     p.add_argument("--relaunched", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
 
@@ -1022,7 +1441,7 @@ def main() -> int:
         print("SyncSwitch only runs on Windows.")
         return 1
 
-    if args.toggle or args.on or args.off or args.status:
+    if args.toggle or args.on or args.off or args.status or args.indicator:
         return run_cli(args)
 
     with contextlib.suppress(Exception):

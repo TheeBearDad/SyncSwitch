@@ -10,6 +10,7 @@ SyncSwitch sits in your system tray. Press **Ctrl+Alt+G** (or any hotkey you cho
 - **Change the hotkey** any time from the tray menu
 - **Tray icon shows the state at a glance**: green **G** = on, grey slashed **G** = off
 - **Remembers your preferred mode**: fullscreen only, or fullscreen and windowed
+- **G-SYNC indicator toggle**: turn NVIDIA's on-screen G-SYNC indicator on or off from the tray
 - **Start with Windows**, with no UAC prompt each time
 - **Command-line options** for scripts, shortcuts and Stream Deck buttons
 - **Lightweight and safe**: uses NVIDIA's own driver API (NVAPI) to change the same setting as the "Enable G-SYNC" checkbox in NVIDIA Control Panel. Nothing is injected into games.
@@ -92,7 +93,7 @@ The tray icon appears just as it does with the .exe. To run it with administrato
 |---|---|
 | **Turn G-SYNC on / off** | Same as the hotkey |
 | **When on, use** | Choose *Fullscreen only* or *Fullscreen and windowed* |
-| **Show G-SYNC indicator** | Show or hide NVIDIA's on-screen label that appears while G-SYNC is active |
+| **Toggle G-SYNC indicator** | Turns NVIDIA's on-screen G-SYNC indicator on or off through Control Panel. Takes several seconds (see below). |
 | **Change hotkey...** | Press a new key combination, then click **Save** |
 | **Show notifications** | Turn the confirmation pop-ups on or off |
 | **Start with Windows** | Launch automatically when you sign in |
@@ -115,7 +116,9 @@ Choose **Change hotkey...**, press the combination you want, and click **Save**.
 
 **When the change takes effect.** The driver reads this setting when a game launches. **Games that are already running may keep their previous G-SYNC state until you restart them.**
 
-**Checking that it works.** Tick **Show G-SYNC indicator** in the tray menu. NVIDIA's on-screen label then appears whenever G-SYNC is active. Like the G-SYNC switch itself, games that are already running pick up the change after a restart. (This is the same setting as **Display → G-SYNC Indicator** in NVIDIA Control Panel.)
+**Checking that it works.** Choose **Toggle G-SYNC indicator** from the tray menu (or **Display → G-SYNC Indicator** in NVIDIA Control Panel). An on-screen label then shows whenever G-SYNC is active.
+
+**How the indicator toggle works.** NVIDIA Control Panel switches the indicator through a private driver call that other apps can't make, and it isn't saved anywhere SyncSwitch could change. So **Toggle G-SYNC indicator** asks Control Panel to do it. SyncSwitch opens Control Panel, waits until it has completely finished loading, picks **Display → G-SYNC Indicator** from its menu (without moving your mouse), waits for Control Panel to finish handling it, then closes it. You'll see Control Panel open for several seconds while this happens. If Control Panel is already open, SyncSwitch uses that window and leaves it open. If Control Panel stops responding, SyncSwitch leaves it alone and tells you.
 
 ## Command line
 
@@ -126,6 +129,10 @@ SyncSwitch.exe --on --mode windowed     Turn on for fullscreen and windowed
 SyncSwitch.exe --on --mode fullscreen   Turn on for fullscreen only
 SyncSwitch.exe --off                    Turn off
 SyncSwitch.exe --status                 Show the current state
+SyncSwitch.exe --indicator on           Turn the G-SYNC indicator on (via Control Panel)
+SyncSwitch.exe --indicator off          Turn the G-SYNC indicator off
+SyncSwitch.exe --indicator toggle       Switch the G-SYNC indicator
+SyncSwitch.exe --version                Show the SyncSwitch version
 ```
 
 Run these from an administrator prompt if your system requires admin rights.
@@ -143,6 +150,8 @@ Settings are stored in `%APPDATA%\SyncSwitch\config.json`. Delete that file to r
 | "nvapi64.dll not found" | No NVIDIA driver is installed, or the NVIDIA GPU isn't driving your display. |
 | Toggle says it needs admin rights | Use **Restart as administrator** from the tray menu. |
 | G-SYNC didn't change in a game | Restart the game; the driver applies the setting at launch. |
+| Indicator toggle says the menu item wasn't found | Your Control Panel has no **Display → G-SYNC Indicator** item, usually because G-SYNC isn't enabled or supported on the current display. |
+| Fullscreen/windowed choice has no effect | Fully quit and reopen the apps and games involved (check the tray for Chrome and Discord), or restart your PC. Reopen NVIDIA Control Panel too: it only reads the setting when it starts. |
 
 ## Uninstalling
 
@@ -152,15 +161,25 @@ Settings are stored in `%APPDATA%\SyncSwitch\config.json`. Delete that file to r
 
 ## Technical details
 
-The app changes these driver settings (IDs from NVIDIA's `NvApiDriverSettings.h`) in the global driver profile:
+SyncSwitch changes these driver settings through NVAPI (names as shown in [NVIDIA Profile Inspector](https://github.com/Orbmu2k/nvidiaProfileInspector)):
 
 | Setting | ID | Values |
 |---|---|---|
-| `VRR_MODE` – "Enable G-SYNC globally" | `0x1194F158` | 0 = off, 1 = fullscreen only, 2 = fullscreen and windowed |
-| `VRRREQUESTSTATE` – "VRR requested state" | `0x1094F1F7` | same as above |
-| `VRROVERLAYINDICATOR` – "Display the VRR Overlay Indicator" | `0x1095F16F` | 0 = hidden, 1 = shown |
+| GSYNC - Application Mode | `0x1194F158` | 0 = off, 1 = fullscreen only, 2 = fullscreen and windowed |
+| GSYNC - Global Mode | `0x1094F1F7` | same as above |
+
+Where they're written: the base (global) profile, plus the active global preset if it has its own copy. This is exactly what NVIDIA Control Panel's **Set up G-SYNC** page changes (checked by recording the page's settings before and after a change), so SyncSwitch and Control Panel always agree. Programs, Control Panel included, read these settings when they start, so reopen them to see a change.
+
+Game profiles are never changed.
+
+### Running the tests
+
+The driver logic has a test suite that runs on any OS (no NVIDIA GPU needed):
+
+```
+python -m unittest discover tests
+```
 
 ## Disclaimer
 
 This is an independent project and is not affiliated with or endorsed by NVIDIA. G-SYNC and NVIDIA are trademarks of NVIDIA Corporation.
-This software was assisted by Claude, I want to be 100% transparent. This is a piece of software I needed for my specific case. If someone needs it and it helps you too that is awesome.
